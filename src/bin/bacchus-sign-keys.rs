@@ -1,14 +1,15 @@
-#[macro_use]
-extern crate log;
-
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use clap::Parser;
+use ed25519_dalek::SigningKey;
+use log::{error, info};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
-
-use clap::Parser;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Parser)]
-#[clap(version, about)]
+#[command(version, about)]
 enum Command {
     Generate(GenerateOptions),
     Pubkey(PubkeyOptions),
@@ -17,10 +18,10 @@ enum Command {
 #[derive(Debug, Parser)]
 /// Generate a keypair.
 struct GenerateOptions {
-    #[clap(short = 'f', long)]
+    #[arg(short = 'f', long)]
     /// Overwrite if keypair already exists
     overwrite: bool,
-    #[clap(name = "PATH", default_value = "/etc/bacchus/keypair")]
+    #[arg(value_name = "PATH", default_value = "/etc/bacchus/keypair")]
     /// Directory to write keypair into
     path: PathBuf,
 }
@@ -28,7 +29,7 @@ struct GenerateOptions {
 #[derive(Debug, Parser)]
 /// Print base64 encoded public key.
 struct PubkeyOptions {
-    #[clap(name = "PATH", default_value = "/etc/bacchus/keypair")]
+    #[arg(value_name = "PATH", default_value = "/etc/bacchus/keypair")]
     /// Directory to read public key from
     path: PathBuf,
 }
@@ -47,12 +48,12 @@ fn generate(options: GenerateOptions) -> Result<(), Error> {
     let GenerateOptions { overwrite, path } = options;
 
     info!("Generating keypair");
-    let mut seed = [0u8; 32];
-    getrandom::getrandom(&mut seed)?;
-
-    let mut pk = [0u8; 32];
-    let mut sk = [0u8; 64];
-    tweetnacl::sign_keypair_seed(&mut pk, &mut sk, &seed);
+    let signing_key = {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *seed)?;
+        SigningKey::from_bytes(&seed)
+    };
+    let keypair = Zeroizing::new(signing_key.to_keypair_bytes());
 
     info!("Writing keypair to {}", path.to_string_lossy());
 
@@ -68,21 +69,21 @@ fn generate(options: GenerateOptions) -> Result<(), Error> {
 
     std::fs::create_dir_all(path).map_err(Error::Keypair)?;
 
-    let mut secret_key = open_options.open(secret_key_path).map_err(Error::Keypair)?;
-    let perms = std::os::unix::fs::PermissionsExt::from_mode(0o600);
-    secret_key.set_permissions(perms)?;
+    let mut secret_key = open_options
+        .mode(0o600)
+        .open(secret_key_path)
+        .map_err(Error::Keypair)?;
+    secret_key.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    secret_key.write_all(&*keypair)?;
     secret_key.sync_all()?;
-    secret_key.write_all(&sk)?;
-    secret_key.flush()?;
-    drop(secret_key);
 
-    let mut public_key = open_options.open(public_key_path).map_err(Error::Keypair)?;
-    let perms = std::os::unix::fs::PermissionsExt::from_mode(0o644);
-    public_key.set_permissions(perms)?;
+    let mut public_key = open_options
+        .mode(0o644)
+        .open(public_key_path)
+        .map_err(Error::Keypair)?;
+    public_key.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    public_key.write_all(signing_key.verifying_key().as_bytes())?;
     public_key.sync_all()?;
-    public_key.write_all(&pk)?;
-    public_key.flush()?;
-    drop(public_key);
 
     Ok(())
 }
@@ -96,7 +97,7 @@ fn pubkey(options: PubkeyOptions) -> Result<(), Error> {
     let mut pk = [0u8; 32];
     let mut public_key = File::open(public_key_path).map_err(Error::Keypair)?;
     public_key.read_exact(&mut pk)?;
-    println!("{}", base64::encode(&pk));
+    println!("{}", STANDARD.encode(pk));
 
     Ok(())
 }
